@@ -1,5 +1,6 @@
 import os
 from datetime import datetime
+from collections import Counter
 from threading import Lock
 from urllib.parse import unquote, urlparse
 
@@ -47,7 +48,7 @@ SISTEMAS = [
 def database_connection():
     dsn = os.environ.get('DATABASE_URL', '').strip()
     if not dsn:
-        raise RuntimeError('DATABASE_URL não está disponível no ambiente.')
+        raise RuntimeError('DATABASE_URL não está configurada. No Render, adicione a URL do MySQL em Environment Variables e faça um novo deploy.')
     parsed = urlparse(dsn)
     database = parsed.path.lstrip('/')
     if not parsed.hostname or not database:
@@ -190,7 +191,7 @@ def save_photo_links(context, links):
 
 def question_control(question):
     text = question['q'].lower()
-    if any(word in text for word in ('nome ', 'cargo ', 'quantos ', 'número de matrículas', 'informe a forma')):
+    if 'nome ' in text or text.startswith('nome'):
         return 'input'
     if 'capacidade' in text or 'lotação máxima' in text:
         return 'capacity'
@@ -256,11 +257,33 @@ def render_questionnaire(questionnaire):
             ui.label('Cada resposta e observação preenchida é gravada automaticamente.').classes('text-xs text-blue-800 mt-2')
 
         progress = ui.label(f'0 de {len(questionnaire["questions"])} perguntas respondidas').classes('text-sm font-semibold text-slate-600')
+        with ui.card().classes('w-full border border-slate-200 shadow-sm'):
+            ui.label('Resumo das respostas').classes('font-bold text-slate-800')
+            ui.label('O gráfico é atualizado conforme as alternativas forem marcadas.').classes('text-xs text-slate-500')
+            chart = ui.echart({
+                'tooltip': {'trigger': 'item'},
+                'legend': {'bottom': 0, 'type': 'scroll'},
+                'series': [{'name': 'Respostas', 'type': 'pie', 'radius': ['35%', '70%'], 'avoidLabelOverlap': True,
+                            'itemStyle': {'borderRadius': 5, 'borderColor': '#fff', 'borderWidth': 2},
+                            'label': {'show': True, 'formatter': '{b}: {c}'},
+                            'data': [{'name': 'Sem respostas', 'value': 1}]}],
+            }).classes('w-full h-80')
         controls = []
+
+        def update_chart():
+            counts = Counter()
+            for item in context['answers'].values():
+                answer = item.get('answer', '')
+                if answer:
+                    counts.update(part.strip() for part in answer.split(',') if part.strip())
+            data = [{'name': name, 'value': value} for name, value in counts.items()]
+            chart.options['series'][0]['data'] = data or [{'name': 'Sem respostas', 'value': 1}]
+            chart.update()
 
         def update_progress():
             answered = sum(1 for item in context['answers'].values() if item.get('answer') or item.get('observation'))
             progress.text = f'{answered} de {len(questionnaire["questions"])} perguntas respondidas'
+            update_chart()
 
         def persist_question(question, answer=None, observation=None):
             item = context['answers'].setdefault(question['n'], {'answer': '', 'observation': ''})
@@ -280,15 +303,25 @@ def render_questionnaire(questionnaire):
             with ui.card().classes('w-full p-4 border border-slate-200 shadow-sm'):
                 ui.label(f'{question["n"]}. {question["q"]}').classes('font-semibold text-slate-800 leading-6')
                 if control_type == 'input':
-                    control = ui.input('Resposta').classes('w-full mt-3').props('outlined dense')
-                elif control_type == 'multiple':
-                    control = ui.select(answer_options(control_type), label='Resposta', multiple=True).classes('w-full mt-3')
+                    control = ui.input('Nome').classes('w-full mt-3').props('outlined dense')
+                    control.on_value_change(lambda event, q=question: persist_question(q, answer=event.value or ''))
                 else:
-                    control = ui.select(answer_options(control_type), label='Resposta').classes('w-full mt-3')
+                    options = answer_options(control_type)
+                    checkboxes = []
+                    with ui.column().classes('w-full mt-3 gap-1'):
+                        for option in options:
+                            checkboxes.append(ui.checkbox(option).classes('w-full'))
+                    control = checkboxes
+
+                    def on_check(_event, q=question, opts=options, boxes=checkboxes):
+                        selected = ', '.join(option for option, box in zip(opts, boxes) if box.value)
+                        persist_question(q, answer=selected)
+
+                    for checkbox in checkboxes:
+                        checkbox.on_value_change(on_check)
                 observation = ui.textarea('Observação').classes('w-full mt-3').props('outlined autogrow')
-                controls.append((question, control, observation))
-                control.on_value_change(lambda event, q=question: persist_question(q, answer=event.value if not isinstance(event.value, list) else ', '.join(event.value)))
                 observation.on_value_change(lambda event, q=question: persist_question(q, observation=event.value or ''))
+                controls.append((question, control, observation))
 
         with ui.card().classes('w-full p-5 bg-amber-50 border border-amber-200'):
             ui.label('Links das fotos da fiscalização').classes('font-bold text-amber-900')
@@ -304,51 +337,23 @@ def save_all(context, controls):
         ui.notify('Informe a escola ou a unidade antes de salvar.', type='warning')
         return
     for question, control, observation in controls:
-        answer = control.value
-        if isinstance(answer, list):
-            answer = ', '.join(answer)
-        save_answer(context, question, answer or '', observation.value or '')
+        if isinstance(control, list):
+            answer = ', '.join(str(getattr(box, 'text', '')) for box in control if box.value)
+        else:
+            answer = control.value or ''
+        save_answer(context, question, answer, observation.value or '')
     save_photo_links(context, context['photo_links'].value or '')
     notify_save(context, 'Questionário salvo no banco de dados.')
 
 
 @ui.page('/')
 def root_page():
-    ui.navigate.to('/main.py')
+    ui.navigate.to('/fiscalizacao')
 
 
 @ui.page('/main.py')
 def main_page():
-    ui.colors(primary='#1e3a8a')
-    with ui.header().classes('bg-blue-950 text-white p-4 flex justify-between items-center shadow-lg'):
-        with ui.row().classes('items-center gap-3'):
-            ui.icon('account_balance', size='32px').classes('text-blue-300')
-            ui.label('Sistema de Controle Interno').classes('text-2xl font-bold tracking-wide')
-        ui.label('Acesso direto').classes('text-sm text-blue-200 hidden sm:block')
-
-    with ui.column().classes('w-full p-6 max-w-7xl mx-auto items-center'):
-        with ui.column().classes('text-center my-6'):
-            ui.label('Módulos do Controle Interno').classes('text-3xl font-extrabold text-gray-800 mb-2')
-            ui.label('Selecione o sistema ou inicie uma fiscalização in loco.').classes('text-base text-gray-600')
-        with ui.grid().classes('w-full grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 my-4 max-w-7xl'):
-            for name, description, url, logo, color in SISTEMAS:
-                with ui.link(target=url, new_tab=True).classes('no-underline w-full'):
-                    with ui.card().classes('p-6 flex flex-col items-center justify-between shadow-md hover:shadow-2xl transition-all duration-300 rounded-xl border border-gray-100 h-full w-full'):
-                        with ui.column().classes('w-full h-44 items-center justify-center mb-2 overflow-hidden'):
-                            ui.image(logo).props('fit=contain').classes('w-full h-full')
-                        ui.label(name).classes('text-base font-semibold text-gray-800 text-center mb-1')
-                        ui.label(description).classes('text-sm text-gray-500 text-center mb-6 flex-grow')
-                        ui.button('Acessar Sistema ↗').classes('w-full text-white font-bold py-2 rounded-lg shadow-sm pointer-events-none').style(f'background-color: {color}')
-            with ui.link(target='/fiscalizacao').classes('no-underline w-full'):
-                with ui.card().classes('p-6 flex flex-col items-center justify-between shadow-md hover:shadow-2xl transition-all duration-300 rounded-xl border border-gray-100 h-full w-full'):
-                    with ui.column().classes('w-full h-44 items-center justify-center mb-2'):
-                        ui.icon('fact_check', size='90px').classes('text-blue-900')
-                    ui.label('Fiscalização in loco').classes('text-base font-semibold text-gray-800 text-center mb-1')
-                    ui.label('Questionários de visitas, observações e links de fotos.').classes('text-sm text-gray-500 text-center mb-6 flex-grow')
-                    ui.button('Abrir fiscalização').classes('w-full bg-blue-900 text-white font-bold py-2 rounded-lg shadow-sm pointer-events-none').props('no-caps')
-
-    with ui.footer().classes('bg-gray-100 text-gray-600 p-4 text-center text-sm border-t mt-12'):
-        ui.label('Sistema de Controle Interno — Francisco Morato © 2026')
+    fiscalizacao_page()
 
 
 @ui.page('/fiscalizacao')
@@ -358,11 +363,10 @@ def fiscalizacao_page():
         with ui.element('div').classes('w-full bg-red-100 text-red-900 p-3'):
             ui.label(f'Banco indisponível: {SCHEMA_ERROR}')
 
-    with ui.header().classes('bg-blue-950 text-white p-4 flex justify-between items-center shadow-lg'):
+    with ui.header().classes('bg-blue-950 text-white p-4 flex items-center shadow-lg'):
         with ui.row().classes('items-center gap-3'):
             ui.icon('fact_check', size='32px').classes('text-blue-300')
             ui.label('Fiscalização in loco').classes('text-2xl font-bold tracking-wide')
-        ui.button('Voltar', icon='arrow_back', on_click=lambda: ui.navigate.to('/main.py')).props('flat no-caps color=white')
 
     with ui.column().classes('w-full max-w-7xl mx-auto p-4 sm:p-6'):
         ui.label('Questionários de fiscalização').classes('text-3xl font-extrabold text-slate-800')
