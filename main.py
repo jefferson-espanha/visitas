@@ -247,14 +247,14 @@ def render_questionnaire(questionnaire):
 
         progress = ui.label(f'0 de {len(questionnaire["questions"])} perguntas respondidas').classes('text-sm font-semibold text-slate-600')
         with ui.card().classes('w-full border border-slate-200 shadow-sm'):
-            ui.label('Resumo das respostas').classes('font-bold text-slate-800')
-            ui.label('O gráfico é atualizado conforme as alternativas forem marcadas.').classes('text-xs text-slate-500')
+            ui.label('Percentual de respostas Sim e Não').classes('font-bold text-slate-800')
+            ui.label('O cálculo considera somente as respostas Sim e Não.').classes('text-xs text-slate-500')
             chart = ui.echart({
-                'tooltip': {'trigger': 'item'},
+                'tooltip': {'trigger': 'item', 'formatter': '{b}: {c}%'},
                 'legend': {'bottom': 0, 'type': 'scroll'},
                 'series': [{'name': 'Respostas', 'type': 'pie', 'radius': ['35%', '70%'], 'avoidLabelOverlap': True,
                             'itemStyle': {'borderRadius': 5, 'borderColor': '#fff', 'borderWidth': 2},
-                            'label': {'show': True, 'formatter': '{b}: {c}'},
+                            'label': {'show': True, 'formatter': '{b}: {c}%'},
                             'data': [{'name': 'Sem respostas', 'value': 1}]}],
             }).classes('w-full h-80')
         controls = []
@@ -264,8 +264,15 @@ def render_questionnaire(questionnaire):
             for item in context['answers'].values():
                 answer = item.get('answer', '')
                 if answer:
-                    counts.update(part.strip() for part in answer.split(',') if part.strip())
-            data = [{'name': name, 'value': value} for name, value in counts.items()]
+                    for part in answer.split(','):
+                        option = part.strip()
+                        if option in {'Sim', 'Não'}:
+                            counts[option] += 1
+            total = sum(counts.values())
+            data = [
+                {'name': name, 'value': round((value / total) * 100, 2)}
+                for name, value in counts.items()
+            ] if total else []
             chart.options['series'][0]['data'] = data or [{'name': 'Sem respostas', 'value': 1}]
             chart.update()
 
